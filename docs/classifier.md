@@ -140,10 +140,6 @@ model instance can be shared by every scan in a process.
 These come from reading the code. They don't affect the shipped model, but they
 would affect a different one.
 
-- **The fold count is fixed at 5.** The per-fold probability buffer is a
-  hard-coded 5-element vector (`TfidfClassifier::classify`). A model with more
-  than 5 folds panics. One with fewer gives correct probabilities, but
-  `fold_prob` has trailing zeros.
 - **Most `tfidf_config` options are read but not applied.** Only `lowercase`
   and `token_pattern` are used. `ngram_range`, `analyzer`, `sublinear_tf`,
   `strip_accents`, `stop_words` and `norm` are parsed, but the Rust code always
