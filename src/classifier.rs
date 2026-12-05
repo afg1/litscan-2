@@ -232,7 +232,7 @@ impl TfidfClassifier {
         let feature_vec: SparseVector = self.vectorizer.vectorize(text);
 
         let mut fold_decisions: Vec<f64> = self.intercept.clone();
-        let mut fold_probs: Vec<f64> = vec![0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut fold_probs: Vec<f64> = vec![0.0; self.folds as usize];
         for fold in 0 .. self.folds as usize {
             for (&index, &value) in feature_vec.indices.iter().zip(feature_vec.values.iter()) {
                 fold_decisions[fold] += self.coef[fold * self.features as usize + index as usize] * value  ;
