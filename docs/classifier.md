@@ -8,7 +8,9 @@ that was exported to plain arrays and re-implemented in Rust
 (`src/classifier.rs`), so scoring runs inside the scan with no Python involved.
 
 The model shipped in `tests/fixtures/` (`model.safetensors`,
-`model_metadata.json`) is believed to be the production model.
+`model_metadata.json`) is the production model. Exporting the production
+pipeline (`workflows/litscan/svc_pipeline.pkl` in rnacentral-import-pipeline)
+with `scripts/export_model.py` reproduces both files exactly.
 
 ## Where it sits in the scan
 
@@ -41,10 +43,16 @@ The arrays and settings describe this model:
 4. **Averaging.** \(P(\text{RNA}) = \frac{1}{5}\sum_k p_k\), and the label is
    \(P > 0.5\).
 
-This is the shape scikit-learn's `CalibratedClassifierCV(method="sigmoid")`
-produces around a linear estimator with five folds. That conclusion is drawn
-from the exported arrays. The type of the underlying linear estimator isn't
-recorded in the files.
+The production model is
+
+```python
+Pipeline([("tfidf", TfidfVectorizer()),
+          ("clf", CalibratedClassifierCV(LinearSVC(), method="sigmoid"))])
+```
+
+with scikit-learn defaults throughout (`C=1`, squared hinge loss, 5 folds),
+fitted with scikit-learn 1.5.2. The exported files don't record the estimator
+type. That was confirmed from the pickled pipeline.
 
 ## How it gets into Rust
 
@@ -102,9 +110,8 @@ The loader reads raw bytes. It doesn't check dtypes or shapes.
 - The text is lower-cased with Rust's `to_lowercase`, then term frequency is
   multiplied by IDF and the vector is L2-normalised.
 
-!!! note "Not yet documented"
-    The script that exports a fitted scikit-learn model to these two files
-    isn't in this repo.
+`scripts/export_model.py` writes both files from a fitted scikit-learn
+pipeline. See [Using your own model](#using-your-own-model).
 
 ### Parity tests
 
@@ -135,19 +142,97 @@ r = model.py_classify("The long non-coding RNA HOTAIR regulates chromatin state.
 Loading the model and building the scanner are independent of each other. One
 model instance can be shared by every scan in a process.
 
+## Using your own model
+
+The filter doesn't have to be about RNA. You can scan for any vocabulary and
+filter articles with your own relevance model, as long as it has the shape the
+Rust code computes.
+
+### What the model can be
+
+The Rust code computes, for each fold, \(d_k = b_k + \mathbf{w}_k \cdot
+\mathbf{x}\) and then the sigmoid calibration. It never needs to know which
+estimator produced \(\mathbf{w}_k\) and \(b_k\). So any **binary linear
+classifier** works: `LinearSVC`, `LogisticRegression`, `SGDClassifier`,
+`RidgeClassifier`, and so on. The restrictions are on the pipeline around it:
+
+| Part | Supported | Not supported |
+|---|---|---|
+| Pipeline | exactly `Pipeline([TfidfVectorizer, CalibratedClassifierCV])` | extra steps (scalers, feature selection, `FeatureUnion`) |
+| Calibration | `CalibratedClassifierCV(method="sigmoid")`, any `cv`, `ensemble=True` or `False` | `method="isotonic"`; an uncalibrated estimator |
+| Classes | exactly 2. The second entry of `classes_` is the "relevant" class, and its probability is what gets scored. | multiclass |
+| `analyzer`, `ngram_range` | `"word"`, `(1, 1)` | bigrams and longer, `"char"`, `"char_wb"` |
+| Term weighting | defaults: `use_idf=True`, `sublinear_tf=False`, `binary=False`, `norm="l2"`; `smooth_idf` either way | anything else |
+| Text handling | `lowercase` either way, `strip_accents=None`, no custom `preprocessor` or `tokenizer` | accent stripping, custom callables |
+| Vocabulary | `stop_words`, `min_df`, `max_df`, `max_features`, a fixed `vocabulary` | |
+| `token_pattern` | the default. Others work if Rust's `regex` crate reads them the same way, so check with `--check`. | |
+
+The settings listed under "Vocabulary" only decide which words go into the
+vocabulary, and the vocabulary is exported as it is. That's why they're all
+fine.
+
+### Exporting
+
+Train and save the pipeline in Python:
+
+```python
+import joblib
+from sklearn.pipeline import Pipeline
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.linear_model import LogisticRegression
+
+pipe = Pipeline([
+    ("tfidf", TfidfVectorizer(min_df=2, stop_words="english")),
+    ("clf", CalibratedClassifierCV(LogisticRegression(max_iter=1000), method="sigmoid", cv=5)),
+])
+pipe.fit(abstracts, labels)          # labels: 0 = not relevant, 1 = relevant
+joblib.dump(pipe, "my_model.pkl")
+```
+
+Then convert it, from a checkout of this repo:
+
+```bash
+uv run --with scikit-learn==<version you trained with> --with safetensors \
+    python scripts/export_model.py my_model.pkl my_model/ --check sample_abstracts.txt
+```
+
+This writes `my_model/model.safetensors` and `my_model/model_metadata.json`.
+Use the same scikit-learn version you trained with, because pickles don't load
+reliably across versions.
+
+- The script checks the pipeline first. If anything in the table above isn't
+  supported, it stops and lists every problem, so a model that litscan-2 would
+  score wrongly never gets exported.
+- `--check` takes a file with one text per line, for example a few hundred
+  abstracts from your training data. It scores each text with scikit-learn and
+  with litscan-2 and fails if any probability differs by more than 1e-9.
+  Always run it: it is the only check that catches a `token_pattern` that
+  Rust's `regex` crate reads differently.
+
+### Using it
+
+```python
+model = litscan_2.get_filter_model("my_model/model.safetensors", "my_model/model_metadata.json")
+litscan_2.scan_shards(scanner, "shards/", "out/", filter_model=model, min_probability=0.5)
+```
+
+The CLI's `scan` and `classify` commands take the same two files. The score is
+still written to the column named `rna_probability`, whatever your model is
+about.
+
 ## Known limitations
 
 These come from reading the code. They don't affect the shipped model, but they
 would affect a different one.
 
-- **Most `tfidf_config` options are read but not applied.** Only `lowercase`
-  and `token_pattern` are used. `ngram_range`, `analyzer`, `sublinear_tf`,
-  `strip_accents`, `stop_words` and `norm` are parsed, but the Rust code always
-  does word unigrams with raw term counts and L2 normalisation. A model with
-  bigrams, `sublinear_tf=True` or accent stripping would load without error and
-  give wrong scores. (`smooth_idf` is fine, because it is already baked into
-  the exported `idf` values.) The `UnsupportedConfig` and `TensorShape` error
-  variants exist for these checks but aren't raised anywhere yet.
+- **The Rust loader doesn't validate anything.** It reads `tfidf_config` but
+  only uses `lowercase` and `token_pattern`. It always does word unigrams with
+  raw term counts and L2 normalisation, and it doesn't check tensor shapes. A
+  hand-made file with bigrams or `sublinear_tf=True` loads without error and
+  gives wrong scores. `scripts/export_model.py` refuses such models, so export
+  with it rather than writing the files yourself. The `UnsupportedConfig` and
+  `TensorShape` error variants exist for these checks but aren't raised yet.
 - **The method name.** It is exposed to Python as `py_classify`, not
   `classify`.
 - **Only binary models.** `proba` is always `[1 − p, p]`, and the second class

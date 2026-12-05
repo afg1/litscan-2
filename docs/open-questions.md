@@ -16,4 +16,3 @@ grep -rn -A2 -e '"Open question"' -e '"Not yet documented"' docs/
 |---|---|---|
 | [How it works](how-it-works.md#building-the-automaton) | Open question | How common decomposed (non-NFC) text is in the shards, and whether to normalise article text before scanning |
 | [Python usage](usage.md#terms-file) | Not yet documented | How the RNAcentral import pipeline generates the terms file |
-| [RNA relevance filter](classifier.md#model_metadatajson-the-configuration) | Not yet documented | The script that exports a scikit-learn model to `model.safetensors` and `model_metadata.json` |
